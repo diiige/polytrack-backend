@@ -2255,9 +2255,9 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
         const reference = gap.dataset.mode === "leader" ? 0 : position - 1;
         const current = frameOf(position);
         const other = frameOf(reference);
-        return current === undefined || other === undefined
-          ? "—"
-          : formatLeaderboardGap(current - other);
+        if (current === undefined || other === undefined) return "—";
+        const text = formatLeaderboardGap(current - other);
+        return gap.dataset.mode === "leader" ? `${text} to 1st place` : text;
       };
       gap.textContent = label();
       gap.addEventListener("click", (event) => {
