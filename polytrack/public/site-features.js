@@ -2153,12 +2153,129 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
         : "Waiting for this map's leaderboard to load";
   }
 
+  // Finish times for each leaderboard position, keyed by `${trackId}:${position}`.
+  // Values are the same millisecond counts the game formats as mm:ss.mmm.
+  const leaderboardFrameCache = new Map();
+  let leaderboardGapToken = 0;
+
+  function formatLeaderboardGap(ms) {
+    const total = Math.max(0, Math.round(ms));
+    const minutes = Math.floor(total / 60000);
+    const seconds = Math.floor((total - minutes * 60000) / 1000);
+    const millis = total - minutes * 60000 - seconds * 1000;
+    const secondsText = minutes > 0
+      ? seconds.toString().padStart(2, "0")
+      : seconds.toString();
+    return `+ ${minutes > 0 ? `${minutes}:` : ""}${secondsText}.${millis.toString().padStart(3, "0")}`;
+  }
+
+  function clearLeaderboardGaps(leaderboard) {
+    for (const gap of leaderboard.querySelectorAll(".polytrack-gap-toggle")) gap.remove();
+  }
+
+  async function fetchLeaderboardFrameAt(trackId, position) {
+    const key = `${trackId}:${position}`;
+    if (leaderboardFrameCache.has(key)) return leaderboardFrameCache.get(key);
+    const query = new URLSearchParams({ trackId, skip: String(position), amount: "1" });
+    const response = await fetch(`/api/v6/leaderboard?${query}`);
+    if (!response.ok) throw new Error(`Leaderboard gap lookup failed with ${response.status}`);
+    const data = await response.json();
+    const frames = Number(data?.entries?.[0]?.frames);
+    if (!Number.isFinite(frames)) throw new Error("Leaderboard gap lookup returned no time");
+    leaderboardFrameCache.set(key, frames);
+    return frames;
+  }
+
+  // Inserts a gap line above every row after the leader. Clicking it switches
+  // between the gap to the player ahead and the gap to the leader.
+  async function renderLeaderboardGaps(trackId, skip, entries, total) {
+    const leaderboard = document.querySelector(".track-info-ui .leaderboard-ui");
+    if (!leaderboard) return;
+    clearLeaderboardGaps(leaderboard);
+    if (!(total >= 2) || entries.length < 1 || selectedLeaderboardTrackId !== trackId) return;
+    const container = leaderboard.querySelector(".container");
+    const rows = Array.from(container?.querySelectorAll("button.main") || []);
+    if (rows.length !== entries.length) return;
+
+    entries.forEach((entry, index) => {
+      const frames = Number(entry?.frames);
+      if (Number.isFinite(frames)) {
+        leaderboardFrameCache.set(`${trackId}:${skip + index}`, frames);
+      }
+    });
+
+    const needed = new Set([0]);
+    for (let index = 0; index < rows.length; index++) {
+      const position = skip + index;
+      if (position < 1) continue;
+      needed.add(position);
+      needed.add(position - 1);
+    }
+    const missing = Array.from(needed).filter(
+      (position) => !leaderboardFrameCache.has(`${trackId}:${position}`),
+    );
+    if (missing.length > 0) {
+      const token = ++leaderboardGapToken;
+      try {
+        await Promise.all(missing.map((position) => fetchLeaderboardFrameAt(trackId, position)));
+      } catch (error) {
+        console.warn("Leaderboard gaps unavailable:", error);
+        return;
+      }
+      if (token !== leaderboardGapToken) return;
+      renderLeaderboardGaps(trackId, skip, entries, total);
+      return;
+    }
+
+    const fontFamily = getComputedStyle(rows[0]).fontFamily;
+    const frameOf = (position) => leaderboardFrameCache.get(`${trackId}:${position}`);
+    rows.forEach((row, index) => {
+      const position = skip + index;
+      if (position < 1) return;
+      const gap = document.createElement("button");
+      gap.type = "button";
+      gap.className = "polytrack-gap-toggle";
+      gap.dataset.mode = "ahead";
+      gap.title = "Click to switch between the gap to the player ahead and the gap to the leader";
+      Object.assign(gap.style, {
+        display: "block",
+        width: "calc(100% - 20px)",
+        margin: "6px 10px 0 10px",
+        padding: "0 0 0 22px",
+        border: "0",
+        background: "none",
+        color: "var(--text-color, #fff)",
+        fontFamily,
+        fontSize: "18px",
+        lineHeight: "1.4",
+        textAlign: "left",
+        cursor: "pointer",
+      });
+      const label = () => {
+        const reference = gap.dataset.mode === "leader" ? 0 : position - 1;
+        const current = frameOf(position);
+        const other = frameOf(reference);
+        return current === undefined || other === undefined
+          ? "—"
+          : formatLeaderboardGap(current - other);
+      };
+      gap.textContent = label();
+      gap.addEventListener("click", (event) => {
+        event.stopPropagation();
+        gap.dataset.mode = gap.dataset.mode === "leader" ? "ahead" : "leader";
+        gap.textContent = label();
+      });
+      row.before(gap);
+    });
+  }
+
   function tagLeaderboardRows(trackId, skip, amount, entries, total) {
     setTimeout(() => {
       if (selectedLeaderboardTrackId !== trackId ||
           typeof document.querySelector !== "function") return;
       const leaderboard = document.querySelector(".track-info-ui .leaderboard-ui");
       if (!leaderboard) return;
+      clearLeaderboardGaps(leaderboard);
       const pages = leaderboard.querySelector(".pages");
       if (total === 0 && entries.length === 0) {
         for (const row of leaderboard.querySelector(".container")
@@ -2186,6 +2303,7 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
           rows[index].setAttribute("data-polytrack-user-id", entry.userId.toLowerCase());
         }
       });
+      renderLeaderboardGaps(trackId, skip, entries, total);
     }, 0);
   }
   function updateLeaderboardAfterPbDeletion(
@@ -2198,6 +2316,9 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
         typeof document.querySelector !== "function") return;
     const leaderboard = document.querySelector(".track-info-ui .leaderboard-ui");
     if (!leaderboard) return;
+    for (const key of Array.from(leaderboardFrameCache.keys())) {
+      if (key.startsWith(`${trackId}:`)) leaderboardFrameCache.delete(key);
+    }
     const container = leaderboard.querySelector(".container");
     const ownRows = Array.from(
       container?.querySelectorAll("button.main[data-polytrack-user-id]") || [],
